@@ -1,6 +1,9 @@
+import hmac
 import os
+import threading
+import time
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -19,7 +22,81 @@ from schemas import (
 
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="Recompile Archive API", version="1.0.0")
+# The interactive docs and the OpenAPI schema list every route. They stay off
+# unless ENABLE_DOCS=1 (local development).
+_docs_on = os.getenv("ENABLE_DOCS") == "1"
+app = FastAPI(
+    title="Recompile Archive API",
+    version="1.0.0",
+    docs_url="/docs" if _docs_on else None,
+    redoc_url="/redoc" if _docs_on else None,
+    openapi_url="/openapi.json" if _docs_on else None,
+)
+
+
+# ---------- Access control ----------
+#
+# Reading is public. Anything that changes data needs the admin token, sent in
+# the X-Admin-Token header. With no ADMIN_TOKEN configured, writes are refused
+# (fail closed); ALLOW_UNAUTHENTICATED_WRITES=1 opens them for local
+# development only.
+
+def require_admin(x_admin_token: str | None = Header(default=None)) -> None:
+    expected = os.getenv("ADMIN_TOKEN", "")
+    if not expected:
+        if os.getenv("ALLOW_UNAUTHENTICATED_WRITES") == "1":
+            return
+        raise HTTPException(status_code=403, detail="Writes are disabled")
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, expected):
+        raise HTTPException(status_code=401, detail="Admin token required")
+
+
+# The public AI endpoints spend money on every call, so they are capped: a
+# global number of calls per day and a smaller number per client per hour.
+# Counters live in memory; a restart resets them, which is acceptable here.
+
+AI_DAILY_LIMIT = int(os.getenv("AI_DAILY_LIMIT", "200"))
+AI_HOURLY_LIMIT_PER_CLIENT = int(os.getenv("AI_HOURLY_LIMIT_PER_CLIENT", "20"))
+MAX_AI_INPUT_CHARS = 500
+
+_ai_lock = threading.Lock()
+_ai_day: list[float] = []
+_ai_clients: dict[str, list[float]] = {}
+
+
+def _has_admin_token(token: str | None) -> bool:
+    expected = os.getenv("ADMIN_TOKEN", "")
+    return bool(expected and token and hmac.compare_digest(token, expected))
+
+
+def ai_rate_limit(
+    request: Request, x_admin_token: str | None = Header(default=None)
+) -> None:
+    if _has_admin_token(x_admin_token):
+        return
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client = forwarded.split(",")[0].strip() or (
+        request.client.host if request.client else "unknown"
+    )
+    now = time.time()
+    with _ai_lock:
+        _ai_day[:] = [t for t in _ai_day if now - t < 86400]
+        recent = [t for t in _ai_clients.get(client, []) if now - t < 3600]
+        if len(_ai_day) >= AI_DAILY_LIMIT or len(recent) >= AI_HOURLY_LIMIT_PER_CLIENT:
+            _ai_clients[client] = recent
+            raise HTTPException(status_code=429, detail="AI usage limit reached, try later")
+        _ai_day.append(now)
+        recent.append(now)
+        _ai_clients[client] = recent
+        if len(_ai_clients) > 5000:
+            for key in [k for k, v in _ai_clients.items() if not v or now - v[-1] > 3600]:
+                del _ai_clients[key]
+
+
+def _check_ai_text(*values: str | None) -> None:
+    for value in values:
+        if value and len(value) > MAX_AI_INPUT_CHARS:
+            raise HTTPException(status_code=422, detail="Input too long")
 
 # Comma-separated origins from env, defaulting to local dev only.
 # In production set CORS_ALLOWED_ORIGINS to include the deployed frontend URL,
@@ -61,7 +138,7 @@ def get_series(series_id: int, db: Session = Depends(get_db)):
     return series
 
 
-@app.post("/series", response_model=SeriesResponse, status_code=201)
+@app.post("/series", response_model=SeriesResponse, status_code=201, dependencies=[Depends(require_admin)])
 def create_series(data: SeriesCreate, db: Session = Depends(get_db)):
     if db.query(Series).filter(Series.slug == data.slug).first():
         raise HTTPException(status_code=409, detail="Slug already exists")
@@ -72,7 +149,7 @@ def create_series(data: SeriesCreate, db: Session = Depends(get_db)):
     return series
 
 
-@app.put("/series/{series_id}", response_model=SeriesResponse)
+@app.put("/series/{series_id}", response_model=SeriesResponse, dependencies=[Depends(require_admin)])
 def update_series(series_id: int, data: SeriesUpdate, db: Session = Depends(get_db)):
     series = db.query(Series).filter(Series.id == series_id).first()
     if series is None:
@@ -84,7 +161,7 @@ def update_series(series_id: int, data: SeriesUpdate, db: Session = Depends(get_
     return series
 
 
-@app.delete("/series/{series_id}")
+@app.delete("/series/{series_id}", dependencies=[Depends(require_admin)])
 def delete_series(series_id: int, db: Session = Depends(get_db)):
     series = db.query(Series).filter(Series.id == series_id).first()
     if series is None:
@@ -115,7 +192,7 @@ def get_article(article_id: int, db: Session = Depends(get_db)):
     return article
 
 
-@app.post("/articles", response_model=ArticleResponse, status_code=201)
+@app.post("/articles", response_model=ArticleResponse, status_code=201, dependencies=[Depends(require_admin)])
 def create_article(data: ArticleCreate, db: Session = Depends(get_db)):
     if data.series_id is not None:
         if db.query(Series).filter(Series.id == data.series_id).first() is None:
@@ -127,7 +204,7 @@ def create_article(data: ArticleCreate, db: Session = Depends(get_db)):
     return article
 
 
-@app.put("/articles/{article_id}", response_model=ArticleResponse)
+@app.put("/articles/{article_id}", response_model=ArticleResponse, dependencies=[Depends(require_admin)])
 def update_article(article_id: int, data: ArticleUpdate, db: Session = Depends(get_db)):
     article = db.query(Article).filter(Article.id == article_id).first()
     if article is None:
@@ -145,7 +222,7 @@ def update_article(article_id: int, data: ArticleUpdate, db: Session = Depends(g
     return article
 
 
-@app.delete("/articles/{article_id}")
+@app.delete("/articles/{article_id}", dependencies=[Depends(require_admin)])
 def delete_article(article_id: int, db: Session = Depends(get_db)):
     article = db.query(Article).filter(Article.id == article_id).first()
     if article is None:
@@ -199,7 +276,7 @@ class SearchResponse(BaseModel):
     summary: str
 
 
-@app.post("/ai/search", response_model=SearchResponse)
+@app.post("/ai/search", response_model=SearchResponse, dependencies=[Depends(ai_rate_limit)])
 def ai_search(req: SearchRequest, db: Session = Depends(get_db)):
     """AI-powered natural-language search across the article archive.
 
@@ -208,6 +285,8 @@ def ai_search(req: SearchRequest, db: Session = Depends(get_db)):
     reasoning. No embeddings/RAG yet — fine for archives at this scale
     (tens of articles); pgvector would be the next step.
     """
+    _check_ai_text(req.query)
+    req.limit = max(1, min(req.limit, 10))
     articles = db.query(Article).all()
     if not articles:
         return SearchResponse(
@@ -269,7 +348,7 @@ class SummarizeResponse(BaseModel):
     key_concepts: list[str]
 
 
-@app.post("/ai/summarize", response_model=SummarizeResponse)
+@app.post("/ai/summarize", response_model=SummarizeResponse, dependencies=[Depends(ai_rate_limit)])
 def ai_summarize(req: SummarizeRequest, db: Session = Depends(get_db)):
     """Generate a 150-200 word summary + 3-5 key technical concepts for an
     article, based on its title, subtitle, and series context.
@@ -348,11 +427,12 @@ class ClassifyResponse(BaseModel):
     alternatives: list[ClassifyAlternative]
 
 
-@app.post("/ai/classify", response_model=ClassifyResponse)
+@app.post("/ai/classify", response_model=ClassifyResponse, dependencies=[Depends(ai_rate_limit)])
 def ai_classify(req: ClassifyRequest, db: Session = Depends(get_db)):
     """Given a candidate new article's title/subtitle, suggest which existing
     series it best fits into, with reasoning + alternative suggestions.
     """
+    _check_ai_text(req.title, req.subtitle)
     series_list = db.query(Series).all()
     if not series_list:
         return ClassifyResponse(
@@ -417,10 +497,10 @@ class AgentRequest(BaseModel):
     message: str
 
 
-@app.post("/ai/agent")
+@app.post("/ai/agent", dependencies=[Depends(require_admin)])
 def ai_agent(req: AgentRequest, db: Session = Depends(get_db)):
     """Natural-language agent that can read, create, and update articles
-    and series via tool use. Returns the model's final reply, the full
+    and series via tool use. Admin only, because it writes. Returns the model's final reply, the full
     agent_steps log, and the iteration count.
 
     See agent.py for tool schemas, tool functions, and the run_agent loop.
